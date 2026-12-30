@@ -9,7 +9,7 @@ is cleared.
 
 from __future__ import annotations
 
-import fcntl
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -42,7 +42,10 @@ Rules:
 - Never return an empty answer, "none", or a sentence about missing context. When the messages exist, always return a title."""
 
 
-def state_dir() -> Path:
+DEFAULT_SOCKET = Path.home() / ".config" / "herdr" / "herdr.sock"
+
+
+def base_state_dir() -> Path:
     configured = os.environ.get("HERDR_PLUGIN_STATE_DIR")
     path = (
         Path(configured)
@@ -54,7 +57,22 @@ def state_dir() -> Path:
 
 
 def socket_path() -> str:
-    return os.environ.get("HERDR_SOCKET_PATH") or os.path.expanduser("~/.config/herdr/herdr.sock")
+    return os.environ.get("HERDR_SOCKET_PATH") or str(DEFAULT_SOCKET)
+
+
+def session_dir() -> Path:
+    """State is kept per Herdr server session, named by its socket path."""
+    base = base_state_dir()
+    sock = socket_path()
+    if os.path.realpath(sock) == os.path.realpath(str(DEFAULT_SOCKET)):
+        path = base
+    else:
+        name = Path(sock).parent.name or "session"
+        safe = re.sub(r"[^A-Za-z0-9_-]", "-", name)[:24] or "session"
+        digest = hashlib.sha256(sock.encode()).hexdigest()[:8]
+        path = base / "sessions" / f"{safe}-{digest}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def setup_logging(directory: Path) -> logging.Logger:
@@ -532,15 +550,23 @@ class Daemon:
         return results
 
 
-def pid_path(directory: Path) -> Path:
-    return directory / "daemon.pid"
+def claim_path(directory: Path) -> Path:
+    return directory / "claim.json"
 
 
-def read_pid(directory: Path) -> int:
+def read_claim(directory: Path) -> int:
     try:
-        return int(pid_path(directory).read_text().strip())
-    except (OSError, ValueError):
+        record = json.loads(claim_path(directory).read_text())
+        pid = int(record.get("pid", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
         return 0
+    return pid if pid > 0 else 0
+
+
+def write_claim(directory: Path, pid: int) -> None:
+    tmp = directory / f".claim.{pid}.tmp"
+    tmp.write_text(json.dumps({"pid": pid}))
+    tmp.replace(claim_path(directory))
 
 
 def alive(pid: int) -> bool:
@@ -553,17 +579,36 @@ def alive(pid: int) -> bool:
     return True
 
 
-def run_daemon() -> int:
-    directory = state_dir()
-    logger = setup_logging(directory)
-    lock_handle = open(directory / "daemon.lock", "a+")
+def take_claim(directory: Path, logger: logging.Logger, timeout: float = 6.0) -> bool:
+    """Claim this server session, waiting for the instance we displace to leave."""
+    old = read_claim(directory)
+    if old == os.getpid():
+        old = 0
+    write_claim(directory, os.getpid())
+    if old and alive(old):
+        deadline = time.time() + timeout
+        while alive(old) and time.time() < deadline:
+            time.sleep(0.05)
+        if alive(old):
+            logger.warning("older daemon pid=%s did not leave", old)
+            return False
+    return True
+
+
+def socket_identity(path: str) -> tuple[int, int] | None:
     try:
-        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        logger.info("another daemon already holds the lock")
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_dev, stat.st_ino)
+
+
+def run_daemon() -> int:
+    directory = session_dir()
+    logger = setup_logging(directory)
+    if not take_claim(directory, logger):
         return 0
 
-    pid_path(directory).write_text(str(os.getpid()))
     stop = threading.Event()
 
     def handle_signal(_signum, _frame):
@@ -575,10 +620,22 @@ def run_daemon() -> int:
     client = HerdrClient()
     state = LabelState(directory / "state.json", logger)
     daemon = Daemon(client, state, logger)
-    logger.info("started pid=%s socket=%s", os.getpid(), client.path)
+    identity = socket_identity(client.path)
+    logger.info("started pid=%s socket=%s dir=%s", os.getpid(), client.path, directory)
     last_error = 0.0
     try:
         while not stop.is_set():
+            holder = read_claim(directory)
+            if holder and holder != os.getpid():
+                logger.info("superseded by pid=%s; leaving", holder)
+                break
+            current_identity = socket_identity(client.path)
+            if current_identity is not None:
+                if identity is None:
+                    identity = current_identity
+                elif current_identity != identity:
+                    logger.info("socket belongs to a successor server; leaving")
+                    break
             try:
                 daemon.poll_once()
             except (OSError, HerdrError, json.JSONDecodeError) as error:
@@ -589,22 +646,21 @@ def run_daemon() -> int:
             stop.wait(POLL_SECONDS)
     finally:
         state.save()
-        try:
-            if read_pid(directory) == os.getpid():
-                pid_path(directory).unlink()
-        except OSError:
-            pass
-        fcntl.flock(lock_handle, fcntl.LOCK_UN)
-        lock_handle.close()
         logger.info("stopped pid=%s", os.getpid())
     return 0
 
 
 def restart() -> int:
-    directory = state_dir()
+    directory = session_dir()
     logger = setup_logging(directory)
-    old = read_pid(directory)
-    if alive(old):
+    old = read_claim(directory)
+    legacy_pid = base_state_dir() / "daemon.pid"
+    if not old and directory == base_state_dir() and legacy_pid.exists():
+        try:
+            old = int(legacy_pid.read_text().strip())
+        except (OSError, ValueError):
+            old = 0
+    if alive(old) and old != os.getpid():
         try:
             os.kill(old, signal.SIGTERM)
         except OSError:
@@ -619,6 +675,10 @@ def restart() -> int:
             except OSError:
                 pass
             time.sleep(0.2)
+    try:
+        legacy_pid.unlink()
+    except OSError:
+        pass
     env = os.environ.copy()
     log_file = open(directory / "live-title.log", "a")
     try:
@@ -632,12 +692,12 @@ def restart() -> int:
         )
     finally:
         log_file.close()
-    deadline = time.time() + 5
+    deadline = time.time() + 6
     while time.time() < deadline:
         if proc.poll() is not None:
             print(f"daemon exited early with status {proc.returncode}", file=sys.stderr)
             return 1
-        new_pid = read_pid(directory)
+        new_pid = read_claim(directory)
         if new_pid == proc.pid:
             print(f"Live Title restarted pid={proc.pid}")
             return 0
@@ -647,8 +707,8 @@ def restart() -> int:
 
 
 def status() -> int:
-    directory = state_dir()
-    pid = read_pid(directory)
+    directory = session_dir()
+    pid = read_claim(directory)
     state = {}
     try:
         state = json.loads((directory / "state.json").read_text())
@@ -658,10 +718,15 @@ def status() -> int:
     for key, record in (state.get("sessions") or {}).items():
         if record.get("label"):
             labels[key] = record["label"]
-    print(json.dumps({"pid": pid, "running": alive(pid), "labels": labels,
-                      "locked_tabs": {k: v.get("locked") for k, v in (state.get("tabs") or {}).items() if v.get("locked")},
-                      "locked_panes": {k: v.get("locked") for k, v in (state.get("panes") or {}).items() if v.get("locked")}},
-                     indent=2, sort_keys=True))
+    print(json.dumps({
+        "pid": pid,
+        "running": alive(pid),
+        "socket": socket_path(),
+        "state_dir": str(directory),
+        "labels": labels,
+        "locked_tabs": {k: v.get("locked") for k, v in (state.get("tabs") or {}).items() if v.get("locked")},
+        "locked_panes": {k: v.get("locked") for k, v in (state.get("panes") or {}).items() if v.get("locked")},
+    }, indent=2, sort_keys=True))
     return 0
 
 

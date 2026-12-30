@@ -12,8 +12,10 @@ herdr plugin link ~/Projects/herdr-live-title
 herdr plugin action invoke herdr.live-title.restart
 ```
 
-The manifest also starts the daemon on the next Herdr server start. To update
-after editing the code, restart the daemon:
+The manifest starts a daemon automatically on every Herdr server start, so
+future Herdr sessions get the plugin without another step. Each Herdr session,
+including a named session, gets one daemon of its own and its own state. To
+update after editing the code, restart the daemon in the current session:
 
 ```sh
 herdr plugin action invoke herdr.live-title.restart
@@ -33,7 +35,7 @@ Remove it:
 herdr plugin unlink herdr.live-title
 ```
 
-Stop a running daemon with `kill "$(cat ~/.local/state/herdr/plugins/herdr.live-title/daemon.pid)"`.
+Stop a running daemon by passing the printed pid from `status` to `kill`.
 
 ## Behavior
 
@@ -94,6 +96,7 @@ Run the tests with:
 python3 -m unittest discover -s tests
 ```
 
-State, the pid file, and the log live under
+The default Herdr session keeps its state and log under
 `$HERDR_PLUGIN_STATE_DIR` (set by Herdr to
-`~/.local/state/herdr/plugins/herdr.live-title`).
+`~/.local/state/herdr/plugins/herdr.live-title`). Named sessions keep theirs
+under `sessions/<name>-<hash>/` beside that directory.
